@@ -171,6 +171,9 @@ scripts/run_asr.sh asr_en.wav                          # 板上 /userdata/mung/w
 scripts/run_asr.sh ~/Downloads/clip.wav                # 本地文件会先上传
 VARIANT=w8a16 scripts/run_asr.sh a.wav b.wav:Japanese  # 选模型；:Japanese 指定翻译目标语言
 TASKS=lid,asr scripts/run_asr.sh a.wav                 # 只做 LID + ASR
+scripts/run_asr.sh --src=zh a.wav b.wav                # 已知语种：不生成 LID，直接写入 <lang>Chinese</lang>
+scripts/run_asr.sh --glossary=格律诗公司,张飞 a.wav      # 术语表放入 <context>
+scripts/run_asr.sh --session a.wav b.wav c.wav         # 会话模式：前面片段的转写作为后面片段的上下文
 ```
 
 输入须为 16 kHz 单声道 WAV：`ffmpeg -i in.xxx -ar 16000 -ac 1 out.wav`。
@@ -183,6 +186,18 @@ TASKS=lid,asr scripts/run_asr.sh a.wav                 # 只做 LID + ASR
 | `REPEAT_PENALTY` | `1.05` | 与 mung 服务端一致 |
 | `AUDIO_MASK` / `LLM_MASK` | `0xff` | NPU 核掩码 |
 
+命令行选项（对其后的所有音频生效，可在音频之间穿插切换；语义与 utlive `gateway.ts` / `engine.ts` 一致）：
+
+| 选项 | 说明 |
+|---|---|
+| `--src=<代码\|名称\|auto>` | 已知源语种（如 `zh`、`zh-CN`、`Chinese`）。第一轮的 assistant 回复直接写入 `<lang>Chinese</lang>`，不再生成；`auto`（默认）为模型识别 |
+| `--tgt=<代码\|名称\|auto>` | 翻译目标语言；`wav:Target` 只对该音频生效 |
+| `--glossary=a,b,...` | 会话术语表，以 `Names and terms: a, b.` 放在上下文最前（≤ 200 字符）；`--glossary=` 清空 |
+| `--history=<句子>` | 手动追加一句历史文本到上下文；`--history=` 清空 |
+| `--session` / `--no-session` | 会话模式：每段音频的 ASR 结果追加到历史；首次识别出的语种被记住，后续音频按已知语种处理 |
+
+支持的语种为 utlive `MUNG_LANGUAGES` 中的 30 种（English、Chinese、Japanese、Cantonese 等）。
+
 ### 5.2 在板上直接运行
 
 ```bash
@@ -194,7 +209,7 @@ LD_LIBRARY_PATH=./lib ./rknn_mung_demo_mt \
   /userdata/mung/wav/asr_en.wav /userdata/mung/wav/other.wav:English
 ```
 
-模型只加载一次，可连续处理多个音频。
+模型只加载一次，可连续处理多个音频；选项写法与 5.1 相同。
 
 ### 5.3 输出
 
@@ -204,11 +219,11 @@ LD_LIBRARY_PATH=./lib ./rknn_mung_demo_mt \
   turn: fed 241 tok (kv 0->248) prefill 130.5 ms, 7 tok in 60.6 ms | <lang>English</lang>
   turn: fed 31 tok (kv 248->328) prefill 59.0 ms, 49 tok in 419.7 ms | <text>Mm-hmm. Oh yeah, ...</text>
   turn: fed 30 tok (kv 328->410) prefill 62.5 ms, 52 tok in 445.2 ms | <translation>嗯，是的。...</translation>
-RESULT	{"wav":"asr_en.wav","sec":15.05,"lid":"English","asr":"...","target":"Chinese","ast":"...",
+RESULT	{"wav":"asr_en.wav","sec":15.05,"lid":"English","lid_known":false,"context":"","asr":"...","target":"Chinese","ast":"...",
         "raw":[...],"enc_ms":..,"total_ms":..,"rtf":..,"ttft_ms":..,"decode_tok":[..],"prefill_tok":[..],...}
 ```
 
-翻译目标默认：LID 为 Chinese 时译成 English，否则译成 Chinese。
+翻译目标默认：LID 为 Chinese 时译成 English，否则译成 Chinese。已知语种时，LID 一行显示为 `turn: LID written in`，`ttft_ms` 改为第一个实际生成轮次（ASR）的首字延迟。
 
 ---
 
@@ -228,7 +243,9 @@ RESULT	{"wav":"asr_en.wav","sec":15.05,"lid":"English","asr":"...","target":"Chi
 
 - 解码：greedy，`repetition_penalty 1.05`，`max_new_tokens = min(512, 128 + ceil(32 × 秒数))`。
 - 结果从 `<lang>` / `<text>` / `<translation>` 标签中提取。
-- 服务端还支持在第一轮文本前加 `<context>历史文本</context>\n`、已知语种时直接写入 LID 回复；板端程序暂未实现这两项。
+- **上下文**：第一轮用户文本为 `<context>{术语行} {历史句子…}</context>\n` + LID 提示；无内容时省略整个标签。术语行最多 200 字符，总长最多 1024 字符，从最新的历史句子往前取，再按说话顺序拼接（同 `engine.ts` 的 `context()`）。
+- **已知语种**：第一轮仍包含音频、上下文和 LID 提示，但 assistant 回复直接写入 `<lang>{Name}</lang>`，与模型自己生成的完全相同，只是少一次生成。
+- 板端与 PyTorch 参考（`scripts/baseline_mung.py`，支持相同选项）构造的上下文逐字节一致。
 - 官方 qwen-asr 的单轮用法（空 system、无任务提示、`language X<asr_text>` 输出）**不适用于 mung**；zoo 原版 `rknn_mung_demo` 即是这种用法，仅作参考。
 
 ---
@@ -264,6 +281,8 @@ eval VARIANT=w8a16 scripts/run_asr.sh $W > export/baseline/mung_rk_w8a16.log 2>&
 
 需要精度选 **w8a16**，需要速度选 **w4a16**；两者都远快于实时。
 
+上下文验证（`export/baseline/ctx_*.{jsonl,log}`）：17 号音频 w4a16 原本把"格律诗公司"识别为"格律师公司"，加 `--glossary=格律诗公司` 后正确。`--session` 连续处理 01→14→17 时，板端上下文与 PyTorch 逐字节一致，第 2、3 段按已知语种处理，三者 ASR 完全一致。
+
 ---
 
 ## 8. 脚本一览
@@ -286,5 +305,6 @@ eval VARIANT=w8a16 scripts/run_asr.sh $W > export/baseline/mung_rk_w8a16.log 2>&
 
 - macOS arm64 rknn3-toolkit 1.2.0 转换 LLM 结果错误（见 §3.3），encoder 不受影响但也统一用 Linux 转换产物。
 - `build-linux.sh` 会删除整个 install 目录（见 §1）。
-- 板端程序尚未实现 `<context>` 历史文本和已知语种跳过 LID。
+- 已知语种与自动识别在 token 层面相同，但 KV cache 的分块不同（一次预填充 279 token，而不是 241 + 7 个解码），fp16 累加顺序随之变化。实测 ASR 9/9 一致，自由翻译偶有个别词不同。
+- 未实现服务端的 `collapseLoops`（复读截断）和繁体中文 OpenCC 转换。
 - `MAX_CONTEXT_LEN`（C++，24k）大于模型 KV 长度（8k），单段音频超过约 6 分钟需重新以更大 `--ctx` 转换。

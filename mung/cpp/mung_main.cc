@@ -9,10 +9,21 @@
 // tokens and reuses the KV cache (keep_history=1); KEEP_HISTORY=0 re-prefills the whole conversation
 // every turn instead (slower, for checking the KV path).
 //
-// Usage: rknn_mung_mt_demo <audio_model> <audio_weight> <llm_model> <llm_weight> <tokenizer> <embedding>
-//                          <audio_core_mask> <llm_core_mask> <wav[:Target]>...
-//   Target = AST target language name (e.g. Chinese / English). Default: English if LID says Chinese,
-//   else Chinese. TASKS=lid,asr,ast picks turns (default all). REPEAT_PENALTY overrides 1.05.
+// Usage: rknn_mung_demo_mt <audio_model> <audio_weight> <llm_model> <llm_weight> <tokenizer> <embedding>
+//                          <audio_core_mask> <llm_core_mask> [options] <wav[:Target]> [options] <wav>...
+//   Target = AST target language (code or name, e.g. zh / Chinese). Default: English if the speech is
+//   Chinese, else Chinese. TASKS=lid,asr,ast picks turns (default all). REPEAT_PENALTY overrides 1.05.
+//
+// Options apply to every clip after them (same behaviour as utlive gateway.ts / engine.ts):
+//   --src=<code|Name|auto>  known source language: the LID turn is written in as <lang>Name</lang>
+//                           instead of generated (one generation less). auto = detect (default).
+//   --tgt=<code|Name|auto>  AST target language for the following clips.
+//   --glossary=a,b,...      session glossary, sent first as "Names and terms: a, b." (<= 200 chars).
+//   --history=<sentence>    append a finalized sentence to the context history; --history= clears it.
+//   --session / --no-session  session mode: each clip's ASR text is appended to the history, and the
+//                           first detected language is remembered as --src for later clips.
+// Turn 1 text is "<context>{glossary line} {newest history sentences}</context>\n" + LID_PROMPT, the
+// context kept within 1024 characters (newest sentences first, then put back in speaking order).
 // Each clip prints one line "RESULT\t{json}".
 #include <math.h>
 #include <stdio.h>
@@ -22,6 +33,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <ctype.h>
 #include <algorithm>
 #include <string>
 #include <vector>
@@ -43,6 +55,70 @@ static const char* ASR_PROMPT = "Transcribe the speech to text, only respond in 
 static std::string ast_prompt(const std::string& t)
 {
     return "Translate the speech to " + t + ", only respond in the following format: <translation>text</translation>.";
+}
+
+// Languages MUNG handles, with the English names its prompts and replies use (utlive protocol).
+static const char* MUNG_LANGUAGES[][2] = {
+    {"en", "English"}, {"zh", "Chinese"}, {"es", "Spanish"}, {"fr", "French"}, {"pt", "Portuguese"},
+    {"ru", "Russian"}, {"id", "Indonesian"}, {"de", "German"}, {"ja", "Japanese"}, {"vi", "Vietnamese"},
+    {"ko", "Korean"}, {"it", "Italian"}, {"yue", "Cantonese"}, {"ms", "Malay"}, {"ar", "Arabic"},
+    {"hi", "Hindi"}, {"th", "Thai"}, {"tr", "Turkish"}, {"pl", "Polish"}, {"nl", "Dutch"},
+    {"uk", "Ukrainian"}, {"cs", "Czech"}, {"sv", "Swedish"}, {"el", "Greek"}, {"ro", "Romanian"},
+    {"hu", "Hungarian"}, {"da", "Danish"}, {"fi", "Finnish"}, {"he", "Hebrew"}, {"fa", "Persian"}};
+
+static std::string lower(std::string s)
+{
+    for (auto& c : s) c = (char)tolower((unsigned char)c);
+    return s;
+}
+
+// "zh-CN" / "zh" / "chinese" -> "Chinese"; "" when MUNG does not know the language.
+static std::string mung_language_name(const std::string& tag)
+{
+    std::string t = lower(tag), primary = t.substr(0, t.find_first_of("-_"));
+    for (auto& l : MUNG_LANGUAGES)
+        if (primary == l[0] || t == lower(l[1])) return l[1];
+    return "";
+}
+
+// Unicode code points (the JS side counts UTF-16 units; equal for CJK and Latin text).
+static size_t n_chars(const std::string& s)
+{
+    size_t n = 0;
+    for (unsigned char c : s) n += (c & 0xC0) != 0x80;
+    return n;
+}
+
+static const size_t CONTEXT_CHARS = 1024, GLOSSARY_CHARS = 200;
+
+// engine.ts context(): glossary line first, then the newest history sentences that fit, in speaking order.
+static std::string build_context(const std::vector<std::string>& glossary, const std::vector<std::string>& history)
+{
+    std::vector<std::string> out;
+    size_t left = CONTEXT_CHARS;
+    std::string terms;
+    for (auto& t : glossary) {
+        std::string next = terms.empty() ? t : terms + ", " + t;
+        if (n_chars(next) > GLOSSARY_CHARS) break;
+        terms = next;
+    }
+    if (!terms.empty()) {
+        std::string line = "Names and terms: " + terms + ".";
+        out.push_back(line);
+        left -= std::min(left, n_chars(line) + 1);
+    }
+    std::vector<std::string> recent;
+    for (size_t i = history.size(); i-- > 0;) {
+        size_t n = n_chars(history[i]);
+        if (n + 1 > left) break;
+        recent.insert(recent.begin(), history[i]);
+        left -= n + 1;
+    }
+    out.insert(out.end(), recent.begin(), recent.end());
+    if (out.empty()) return "";
+    std::string joined;
+    for (size_t i = 0; i < out.size(); i++) joined += (i ? " " : "") + out[i];
+    return "<context>" + joined + "</context>\n";
 }
 
 // ---------------------------------------------------------------- generation capture
@@ -241,12 +317,47 @@ int main(int argc, char** argv)
         return -1;
     }
 
+    std::string opt_src, opt_tgt;  // canonical names, "" = auto
+    std::vector<std::string> glossary, history;
+    bool session = false;
+
     for (int i = 9; i < argc; i++) {
-        std::string arg = argv[i], wav = arg, target;
+        std::string arg = argv[i];
+        if (arg.rfind("--", 0) == 0) {
+            size_t eq = arg.find('=');
+            std::string key = arg.substr(2, eq == std::string::npos ? std::string::npos : eq - 2);
+            std::string val = eq == std::string::npos ? "" : arg.substr(eq + 1);
+            if (key == "src" || key == "tgt") {
+                std::string name = lower(val) == "auto" || val.empty() ? "" : mung_language_name(val);
+                if (!val.empty() && lower(val) != "auto" && name.empty()) { printf("unsupported language: %s\n", val.c_str()); return -1; }
+                (key == "src" ? opt_src : opt_tgt) = name;
+            } else if (key == "glossary") {
+                glossary.clear();
+                for (size_t a = 0; a <= val.size();) {
+                    size_t b = val.find(',', a);
+                    if (b == std::string::npos) b = val.size();
+                    std::string t = trim(val.substr(a, b - a));
+                    if (!t.empty()) glossary.push_back(t);
+                    a = b + 1;
+                }
+            } else if (key == "history") {
+                if (val.empty()) history.clear(); else history.push_back(val);
+            } else if (key == "session") {
+                session = true;
+            } else if (key == "no-session") {
+                session = false;
+            } else {
+                printf("unknown option: %s\n", arg.c_str());
+                return -1;
+            }
+            continue;
+        }
+        std::string wav = arg, target = opt_tgt;
         size_t colon = arg.rfind(':');
         if (colon != std::string::npos && arg.find(".wav", colon) == std::string::npos) {
             wav = arg.substr(0, colon);
-            target = arg.substr(colon + 1);
+            target = mung_language_name(arg.substr(colon + 1));
+            if (target.empty()) { printf("unsupported language: %s\n", arg.substr(colon + 1).c_str()); return -1; }
         }
         audio_buffer_t audio;
         memset(&audio, 0, sizeof(audio));
@@ -261,17 +372,26 @@ int main(int argc, char** argv)
         if (inference_qwen3_asr_audio(&app.audio, &audio, audio_embeds.data()) != 0) { printf("encoder failed\n"); continue; }
         float enc_ms = (getCurrentTimeUs() - t0) / 1000.f;
 
-        // Turn 1: system + audio + LID
+        // Turn 1: system + audio + context + LID; answered from the known language when there is one.
+        std::string context = build_context(glossary, history);
         std::vector<float16> conv;
         append_text(conv, std::string(SYSTEM_PREFIX) + "<|audio_start|>");
         conv.insert(conv.end(), audio_embeds.begin(), audio_embeds.end());
-        append_text(conv, std::string("<|audio_end|>") + LID_PROMPT + "<|im_end|>\n<|im_start|>assistant\n");
+        append_text(conv, "<|audio_end|>" + context + LID_PROMPT + "<|im_end|>\n<|im_start|>assistant\n");
         rknn3_session_clear_kvcache(app.llm.rknn_sess, RKNN3_KVCACHE_CLEAR_ALL, NULL);
         size_t n_in_kv = 0;
         turn_result lid{}, asr{}, ast{};
-        run_turn(&app, conv, n_in_kv, keep_kv, max_new, &lid);
+        bool lid_known = !opt_src.empty();
+        if (lid_known) {
+            lid.raw = "<lang>" + opt_src + "</lang>";
+            append_text(conv, lid.raw + "<|im_end|>\n");
+            printf("  turn: LID written in | %s\n", lid.raw.c_str());
+        } else {
+            run_turn(&app, conv, n_in_kv, keep_kv, max_new, &lid);
+        }
         std::string lang = trim(extract_tag(lid.raw, "lang"));
-        if (target.empty()) target = (lang.rfind("Chinese", 0) == 0 || lang.rfind("chinese", 0) == 0) ? "English" : "Chinese";
+        if (session && opt_src.empty() && !mung_language_name(lang).empty()) opt_src = mung_language_name(lang);
+        if (target.empty()) target = lower(lang).rfind("chinese", 0) == 0 ? "English" : "Chinese";
 
         if (do_asr) {
             append_text(conv, std::string("<|im_start|>user\n") + ASR_PROMPT + "<|im_end|>\n<|im_start|>assistant\n");
@@ -282,16 +402,22 @@ int main(int argc, char** argv)
             run_turn(&app, conv, n_in_kv, keep_kv, max_new, &ast);
         }
         float total_ms = (getCurrentTimeUs() - t0) / 1000.f;
+        std::string asr_text = trim(extract_tag(asr.raw, "text"));
+        if (session && !asr_text.empty()) history.push_back(asr_text);
+        // first generated token: LID's when it ran, else the next turn's
+        const turn_result& first = !lid_known ? lid : (do_asr ? asr : ast);
 
-        printf("RESULT\t{\"wav\":%s,\"sec\":%.2f,\"lid\":%s,\"asr\":%s,\"target\":%s,\"ast\":%s,"
+        printf("RESULT\t{\"wav\":%s,\"sec\":%.2f,\"lid\":%s,\"lid_known\":%s,\"context\":%s,"
+               "\"asr\":%s,\"target\":%s,\"ast\":%s,"
                "\"raw\":[%s,%s,%s],\"enc_ms\":%.1f,\"total_ms\":%.1f,\"rtf\":%.4f,"
                "\"ttft_ms\":%.1f,\"decode_tok\":[%d,%d,%d],\"decode_ms\":[%.1f,%.1f,%.1f],"
                "\"prefill_tok\":[%d,%d,%d],\"prefill_ms\":[%.1f,%.1f,%.1f]}\n",
                json_str(wav.substr(wav.rfind('/') + 1)).c_str(), sec, json_str(lang).c_str(),
-               json_str(trim(extract_tag(asr.raw, "text"))).c_str(), json_str(target).c_str(),
+               lid_known ? "true" : "false", json_str(context).c_str(), json_str(asr_text).c_str(),
+               json_str(target).c_str(),
                json_str(trim(extract_tag(ast.raw, "translation"))).c_str(), json_str(lid.raw).c_str(),
                json_str(asr.raw).c_str(), json_str(ast.raw).c_str(), enc_ms, total_ms,
-               sec > 0 ? total_ms / 1000.f / sec : 0.f, enc_ms + lid.prefill_ms, lid.n_decode, asr.n_decode,
+               sec > 0 ? total_ms / 1000.f / sec : 0.f, enc_ms + first.prefill_ms, lid.n_decode, asr.n_decode,
                ast.n_decode, lid.decode_ms, asr.decode_ms, ast.decode_ms, lid.n_prefill, asr.n_prefill,
                ast.n_prefill, lid.prefill_ms, asr.prefill_ms, ast.prefill_ms);
         fflush(stdout);

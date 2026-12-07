@@ -1,0 +1,10 @@
+# model weights & large artifacts
+*.safetensors
+model/tokenizer.json
+.*.safetensors.*
+export/
+firmware/
+.venv/
+rknn3-model-zoo/
+Qwen3-ASR/
+__pycache__/

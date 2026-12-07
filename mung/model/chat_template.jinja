@@ -1,0 +1,43 @@
+{%- macro render_content(content) -%}
+    {%- if content is string -%}
+        {{- content -}}
+    {%- elif content is mapping -%}
+        {%- if content.type is defined and content.type == 'audio'
+            or content.audio is defined
+            or content.audio_url is defined
+            or content.path is defined -%}
+            {{- '<|audio_start|><|audio_pad|><|audio_end|>' -}}
+        {%- elif content.text is defined -%}
+            {{- content.text -}}
+        {%- endif -%}
+    {%- elif content is not none and content is iterable -%}
+        {%- for item in content -%}
+            {%- if item is string -%}
+                {{- item -}}
+            {%- elif item is mapping -%}
+                {%- if item.type is defined and item.type == 'audio'
+                    or item.audio is defined
+                    or item.audio_url is defined
+                    or item.path is defined -%}
+                    {{- '<|audio_start|><|audio_pad|><|audio_end|>' -}}
+                {%- elif item.text is defined -%}
+                    {{- item.text -}}
+                {%- endif -%}
+            {%- endif -%}
+        {%- endfor -%}
+    {%- endif -%}
+{%- endmacro -%}
+
+{%- if messages|length > 0 and messages[0].role != 'system' -%}
+    {{- '<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n' -}}
+{%- endif -%}
+
+{%- for message in messages -%}
+    {{- '<|im_start|>' + message.role + '\n' -}}
+    {{- render_content(message.content) -}}
+    {{- '<|im_end|>\n' -}}
+{%- endfor -%}
+
+{%- if add_generation_prompt -%}
+    {{- '<|im_start|>assistant\n' -}}
+{%- endif -%}
